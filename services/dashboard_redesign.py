@@ -43,6 +43,10 @@ def _section(title: str, *cards: dict, wide: bool = False) -> dict:
     ]}
     if wide:
         result["column_span"] = 2
+        # A two-section span has 24 columns. A normal card defaults to only
+        # twelve, leaving an invisible half-width gutter unless it opts in.
+        for card in result["cards"]:
+            card["grid_options"] = {**card.get("grid_options", {}), "columns": "full"}
     return result
 
 
@@ -216,6 +220,105 @@ def _load_forecast(entities: dict[str, str]) -> dict:
     )
 
 
+def _generation_summary(entities: dict[str, str]) -> dict:
+    """One compact summary; missing arrays are not promoted to empty charts.
+
+    In particular a zero from yesterday's cached daily sensor must not be
+    presented as a measured zero for today.
+    """
+    daily = entities.get("daily_energy", "")
+    monthly = entities.get("history_monthly_energy", "")
+    yearly = entities.get("history_yearly_energy", "")
+    return _markdown(
+        "### Сонячна генерація\n\n"
+        "{% set daily = states('" + daily + "') | float(none) %}\n"
+        "{% set stale = state_attr('" + daily + "', 'daily_energy_stale') %}\n"
+        "{% set date = state_attr('" + daily + "', 'daily_energy_date') %}\n"
+        "{% if daily is none %}Сьогодні: дані ще не надійшли.\n"
+        "{% elif stale is sameas true %}Останній добовий підсумок: "
+        "**{{ daily | round(2) }} кВт·год**{% if date %} за {{ date }}{% endif %}. "
+        "Сьогоднішній підсумок ще не оновлено.\n"
+        "{% else %}Сьогодні: **{{ daily | round(2) }} кВт·год**.\n{% endif %}\n\n"
+        "{% set month = states('" + monthly + "') | float(none) %}\n"
+        "{% set year = states('" + yearly + "') | float(none) %}\n"
+        "{% if month is not none %}За місяць: **{{ month | round(2) }} кВт·год**. "
+        "{% endif %}"
+        "{% if year is not none %}За рік: **{{ year | round(2) }} кВт·год**. "
+        "{% endif %}"
+        "{% if month is none and year is none %}Місячні та річні підсумки "
+        "ще не надійшли від інвертора.{% endif %}"
+    )
+
+
+def build_analytics_view(
+    config: dict, entity_map: dict[str, str], *, dashboard_path: str = "powmr-energy",
+) -> dict:
+    """Build a dense daily analytics page without changing original detail cards.
+
+    Recorder history is available independently of the inverter's optional
+    monthly/yearly history arrays. Keep those optional charts in their original
+    detail page instead of giving empty placeholders most of the main screen.
+    This also permits a targeted update of an already redesigned dashboard.
+    """
+    if not dashboard_path or "/" in dashboard_path or not re.fullmatch(r"[a-z0-9_-]+", dashboard_path):
+        raise ValueError("Expected a dashboard URL path, without slash")
+    entities = _discover_entities(config, entity_map)
+    power = [(entities.get(key, ""), label) for key, label in (
+        ("pv_power", "Сонце"), ("load_power", "Будинок"),
+        ("grid_import_power", "Споживання з мережі"),
+    )]
+    if not power[-1][0] and entities.get("grid_power"):
+        power[-1] = (entities["grid_power"], "Мережа")
+    left = []
+    if any(entity for entity, _ in power):
+        left.append({"type": "history-graph", "title": "Потужність · останні 24 години",
+                     "hours_to_show": 24,
+                     "entities": [{"entity": entity, "name": label}
+                                  for entity, label in power if entity]})
+    else:
+        # A user's custom entity binding can exist only in their history card.
+        history = next((c for c in _cards(config.get("views", []))
+                        if c.get("type") == "history-graph"), None)
+        if history:
+            left.append(deepcopy(history))
+    left.append(_generation_summary(entities))
+
+    right = []
+    soc_rows = [(entities.get("battery_soc", ""), "За інвертором"),
+                (entities.get("battery_soc_corrected", ""), "Для керування")]
+    seen = set()
+    distinct_soc_rows = []
+    for entity, label in soc_rows:
+        if entity and entity not in seen:
+            seen.add(entity)
+            distinct_soc_rows.append((entity, label))
+    soc_rows = distinct_soc_rows
+    if soc_rows:
+        right.append({"type": "history-graph", "title": "Заряд батареї · останні 24 години",
+                      "hours_to_show": 24,
+                      "entities": [{"entity": entity, "name": label} for entity, label in soc_rows]})
+    value = _entities("Валова оцінка", [
+        (entities.get("daily_savings", ""), "Сьогодні"),
+        (entities.get("monthly_savings", ""), "За місяць"),
+    ])
+    if value:
+        right.extend([value, _markdown(
+            "Вартість енергії розряду батареї. Витрати заряджання та втрати не відняті."
+        )])
+    history_path = next((view.get("path") for view in config.get("views", [])
+                         if isinstance(view, dict) and view.get("path") in ("powmr-history", "powmr-power")), None)
+    if history_path:
+        left.append(_link("Місячна та річна історія →", f"/{dashboard_path}/{history_path}"))
+    sections = []
+    for cards in (left, right):
+        if cards:
+            for card in cards:
+                card["grid_options"] = {**card.get("grid_options", {}), "columns": "full"}
+            sections.append({"type": "grid", "cards": cards})
+    return {"title": "Аналітика", "path": "powmr-analytics", "type": "sections",
+            "max_columns": 2, "dense_section_placement": True, "sections": sections}
+
+
 def build_redesigned_dashboard(
     existing_config: dict,
     entity_map: dict[str, str],
@@ -323,30 +426,7 @@ def build_redesigned_dashboard(
         ]), _link("Аналітика →", route("powmr-analytics"), "mdi:chart-line")),
     ]
 
-    analytics_sections = []
-    seen_charts = set()
-    for card in all_cards:
-        if card.get("type") not in {"custom:power-history-card", "custom:solar-energy-chart", "custom:total-energy-card"}:
-            continue
-        key = (card["type"], card.get("entity"), card.get("attribute"))
-        if key in seen_charts:
-            continue
-        seen_charts.add(key)
-        analytics_sections.append(_section(card.get("title") or "Енергія", deepcopy(card), wide=True))
-    if not analytics_sections:
-        analytics_sections.append(_section("Енергія", _entities("Генерація", [
-            (entities.get("daily_energy", ""), "За сьогодні"),
-            (entities.get("history_monthly_energy", ""), "За місяць"),
-            (entities.get("history_yearly_energy", ""), "За рік"),
-        ])))
-    analytics_sections.append(_section("Вартість", _entities("Валова оцінка", [
-        (entities.get("daily_savings", ""), "Сьогодні"),
-        (entities.get("monthly_savings", ""), "За місяць"),
-    ]), _markdown("Оцінка вартості енергії розряду батареї. Витрати заряджання та втрати не відняті.")))
-    history_path = detail_for("powmr-history", "powmr-power")
-    if history_path:
-        analytics_sections.append(_section("Графіки та періоди", _link(
-            "Потужність, SOC та історія", route(history_path), "mdi:chart-timeline-variant")))
+    analytics_view = build_analytics_view(config, entities, dashboard_path=dashboard_path)
 
     automation_sections = [_section("Рішення та стан", _decision(entities)),
                            _section("Готовність прогнозного керування", _readiness(entities),
@@ -420,7 +500,7 @@ def build_redesigned_dashboard(
         ]))
     config["views"] = [
         _view("Огляд", "powmr-overview", overview_sections),
-        _view("Аналітика", "powmr-analytics", analytics_sections),
+        analytics_view,
         _view("Автоматика", "powmr-automation", automation_sections),
         _view("Система", "powmr-system", system_sections),
         *custom_views, forecast_view, *details,

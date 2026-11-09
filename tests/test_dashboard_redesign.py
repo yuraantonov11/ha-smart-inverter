@@ -130,12 +130,81 @@ class DashboardRedesignTests(unittest.TestCase):
             if card.get("type") == "button" and card.get("tap_action", {}).get("action") == "navigate":
                 self.assertFalse(card["show_icon"])
                 self.assertTrue(card["show_name"])
-                self.assertEqual(card["grid_options"], {"columns": 12, "rows": 1})
+                self.assertIn(card["grid_options"]["columns"], (12, "full"))
+                self.assertEqual(card["grid_options"]["rows"], 1)
                 self.assertIn("icon", card)
         overview_entities = [card for card in module._cards(output["views"][0]["sections"][1])
                              if card.get("type") == "entities"]
         self.assertTrue(overview_entities)
         self.assertTrue(all("title" not in card for card in overview_entities))
+
+    def test_analytics_uses_recorder_charts_and_compact_columns(self):
+        entities = dict(ENTITIES, grid_import_power="sensor.grid_import",
+                        daily_energy="sensor.daily_pv", daily_savings="sensor.day_value")
+        output, _ = build(fixture(), entities)
+        analytics = next(view for view in output["views"] if view["path"] == "powmr-analytics")
+        self.assertEqual(analytics["max_columns"], 2)
+        self.assertTrue(analytics["dense_section_placement"])
+        self.assertEqual(len(analytics["sections"]), 2)
+        charts = [card for card in module._cards(analytics) if card.get("type") == "history-graph"]
+        self.assertEqual(len(charts), 2)
+        self.assertEqual({row["entity"] for row in charts[0]["entities"]},
+                         {"sensor.renamed_pv", "sensor.house", "sensor.grid_import"})
+        self.assertEqual({row["entity"] for row in charts[1]["entities"]},
+                         {"sensor.raw_soc", "sensor.control_soc"})
+        self.assertTrue(all(chart["hours_to_show"] == 24 for chart in charts))
+        self.assertTrue(all("column_span" not in section for section in analytics["sections"]))
+        self.assertTrue(all(card["grid_options"]["columns"] == "full"
+                            for section in analytics["sections"] for card in section["cards"]))
+
+    def test_optional_period_charts_are_preserved_in_details_not_empty_main_placeholders(self):
+        source = fixture()
+        original = {"title": "Історія", "path": "powmr-history", "cards": [
+            {"type": "custom:solar-energy-chart", "entity": "sensor.month",
+             "attribute": "daily_energy_kwh", "title": "Енергія PV за місяць"},
+            {"type": "custom:power-history-card", "entity": "sensor.year",
+             "attribute": "monthly_energy_kwh", "title": "Енергія PV за рік"},
+        ]}
+        source["views"].append(original)
+        output, _ = build(source, ENTITIES)
+        analytics = next(view for view in output["views"] if view["path"] == "powmr-analytics")
+        self.assertNotIn("custom:solar-energy-chart", repr(analytics))
+        self.assertNotIn("custom:power-history-card", repr(analytics))
+        self.assertIn("/powmr-energy/powmr-history", repr(analytics))
+        history = next(view for view in output["views"] if view["path"] == "powmr-history")
+        self.assertEqual(history["cards"], original["cards"])
+        self.assertTrue(history["subview"])
+
+    def test_generation_summary_distinguishes_stale_zero_from_todays_measured_zero(self):
+        from jinja2 import Environment
+        environment = Environment()
+        source = module._generation_summary({"daily_energy": "sensor.daily"})["content"]
+        environment.globals.update(
+            states=lambda entity: "0" if entity == "sensor.daily" else "unknown",
+            state_attr=lambda entity, key: {"daily_energy_stale": True,
+                                           "daily_energy_date": "2026-11-07"}.get(key),
+        )
+        rendered = environment.from_string(source).render()
+        self.assertIn("за 2026-11-07", rendered)
+        self.assertIn("Сьогоднішній підсумок ще не оновлено", rendered)
+        self.assertNotIn("Сьогодні: **0.0", rendered)
+        self.assertIn("Місячні та річні підсумки ще не надійшли", rendered)
+        environment.globals["state_attr"] = lambda entity, key: False if key == "daily_energy_stale" else "2026-11-08"
+        rendered = environment.from_string(source).render()
+        self.assertIn("Сьогодні: **0.0 кВт·год**", rendered)
+        self.assertNotIn("ще не оновлено", rendered)
+
+    def test_wide_sections_fill_inner_grid_including_forecast(self):
+        source = fixture()
+        source["views"][2]["cards"].append({"type": "custom:pv-comparison-card", "entity": "sensor.curve"})
+        output, _ = build(source, ENTITIES)
+        curated = [view for view in output["views"]
+                   if not view.get("subview") or view["path"] == "powmr-forecasts"]
+        wide_sections = [section for view in curated for section in view.get("sections", [])
+                         if section.get("column_span") == 2]
+        self.assertGreaterEqual(len(wide_sections), 2)
+        for section in wide_sections:
+            self.assertTrue(all(card["grid_options"]["columns"] == "full" for card in section["cards"]))
 
     def test_system_connection_has_one_source_disclaimer_with_ble(self):
         output, _ = build(fixture(), ENTITIES)

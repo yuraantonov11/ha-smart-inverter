@@ -43,3 +43,8 @@ template can be regenerated with `scripts/build_dashboard_template.py`.
 
 This is a presentation change: HEMS algorithms, control SOC, source policies,
 battery limits, command dispatcher and stored energy statistics are unchanged.
+
+### Compact analytics
+
+The analytics page uses two full-width card columns with Recorder history for power and SOC. Optional inverter monthly/yearly arrays remain on the preserved history detail page. Missing arrays no longer occupy the main page as empty charts. Cached daily totals show their source date when marked stale. Existing dashboards can replace only the analytics view with build_analytics_view, preserving unrelated edits.
+

@@ -11,6 +11,8 @@ views:
     - type: heading
       heading: Потік енергії
       heading_style: title
+      grid_options:
+        columns: full
     - type: custom:k-flow-card
       inverter_name: Інвертор
       sun: sun.sun
@@ -110,19 +112,64 @@ views:
 - title: Аналітика
   path: powmr-analytics
   type: sections
-  max_columns: 3
-  dense_section_placement: false
+  max_columns: 2
+  dense_section_placement: true
   sections:
   - type: grid
     cards:
-    - type: heading
-      heading: Енергія
-      heading_style: title
+    - type: history-graph
+      title: Потужність · останні 24 години
+      hours_to_show: 24
+      entities:
+      - entity: sensor.smart_solar_inverter_pv_power
+        name: Сонце
+      - entity: sensor.smart_solar_inverter_load_power
+        name: Будинок
+      - entity: sensor.smart_solar_inverter_grid_import_power
+        name: Споживання з мережі
+      grid_options:
+        columns: full
+    - type: markdown
+      content: |-
+        ### Сонячна генерація
+
+        {% set daily = states('') | float(none) %}
+        {% set stale = state_attr('', 'daily_energy_stale') %}
+        {% set date = state_attr('', 'daily_energy_date') %}
+        {% if daily is none %}Сьогодні: дані ще не надійшли.
+        {% elif stale is sameas true %}Останній добовий підсумок: **{{ daily | round(2) }} кВт·год**{% if date %} за {{ date }}{% endif %}. Сьогоднішній підсумок ще не оновлено.
+        {% else %}Сьогодні: **{{ daily | round(2) }} кВт·год**.
+        {% endif %}
+
+        {% set month = states('') | float(none) %}
+        {% set year = states('') | float(none) %}
+        {% if month is not none %}За місяць: **{{ month | round(2) }} кВт·год**. {% endif %}{% if year is not none %}За рік: **{{ year | round(2) }} кВт·год**. {% endif %}{% if month is none and year is none %}Місячні та річні підсумки ще не надійшли від інвертора.{% endif %}
+      grid_options:
+        columns: full
+    - type: button
+      name: Місячна та річна історія →
+      icon: mdi:arrow-right
+      show_icon: false
+      show_name: true
+      show_state: false
+      grid_options:
+        columns: full
+        rows: 1
+      tap_action:
+        action: navigate
+        navigation_path: /powmr-energy/powmr-power
   - type: grid
     cards:
-    - type: heading
-      heading: Вартість
-      heading_style: title
+    - type: history-graph
+      title: Заряд батареї · останні 24 години
+      hours_to_show: 24
+      entities:
+      - entity: sensor.smart_solar_inverter_battery_soc
+        name: За інвертором
+      - entity: sensor.smart_solar_inverter_battery_soc_corrected
+        name: Для керування
+      grid_options:
+        columns: full
     - type: entities
       show_header_toggle: false
       entities:
@@ -131,26 +178,12 @@ views:
       - entity: sensor.smart_solar_inverter_monthly_savings
         name: За місяць
       title: Валова оцінка
-    - type: markdown
-      content: Оцінка вартості енергії розряду батареї. Витрати заряджання та втрати
-        не відняті.
-  - type: grid
-    cards:
-    - type: heading
-      heading: Графіки та періоди
-      heading_style: title
-    - type: button
-      name: Потужність, SOC та історія
-      icon: mdi:chart-timeline-variant
-      show_icon: false
-      show_name: true
-      show_state: false
       grid_options:
-        columns: 12
-        rows: 1
-      tap_action:
-        action: navigate
-        navigation_path: /powmr-energy/powmr-power
+        columns: full
+    - type: markdown
+      content: Вартість енергії розряду батареї. Витрати заряджання та втрати не відняті.
+      grid_options:
+        columns: full
 - title: Автоматика
   path: powmr-automation
   type: sections
@@ -406,10 +439,14 @@ views:
     - type: heading
       heading: Погодинний прогноз і факт
       heading_style: title
+      grid_options:
+        columns: full
     - type: custom:pv-comparison-card
       entity: sensor.smart_solar_inverter_pv_generation_curve
       forecast_entity: sensor.smart_solar_inverter_forecast_tomorrow
       title: Генерація та прогноз PV
+      grid_options:
+        columns: full
     column_span: 2
   subview: true
   back_path: /powmr-energy/powmr-automation
