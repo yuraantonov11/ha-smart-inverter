@@ -1008,14 +1008,14 @@ class InverterApiClient:
         # and "invalid token" in production — none of which triggered
         # re-auth, leading to an infinite "no data, retry" loop on stale
         # tokens until the user manually reloaded the integration.
-        if code in (9, 401, 1001, 1002, 40101, 40102):
+        if str(code) in ("9", "401", "1001", "1002", "40101", "40102", "100009"):
             raise TokenExpiredError(
                 f"Token expired on {endpoint} (code={code})"
             )
         if isinstance(message, str):
             msg_lower = message.lower()
             if (
-                ("token" in msg_lower and ("expired" in msg_lower or "invalid" in msg_lower))
+                ("token" in msg_lower and ("expired" in msg_lower or "invalid" in msg_lower or "missing" in msg_lower))
                 or ("auth" in msg_lower and ("fail" in msg_lower or "invalid" in msg_lower or "denied" in msg_lower))
                 or ("unauthorized" in msg_lower)
                 or ("session" in msg_lower and ("expired" in msg_lower or "invalid" in msg_lower))
