@@ -138,7 +138,19 @@ async def exercise():
         c.hass.config = SimpleNamespace(time_zone='UTC')
         def update(entry,options):entry.options = options
         c.hass.config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=update))
-        with patch('hems.pv_coordinator.ZoneInfo',return_value=timezone.utc):
+        # This test exercises the real coordinator wiring, but its HA object
+        # is deliberately minimal. Keep HA's storage internals out of scope.
+        storage = ModuleType('homeassistant.helpers.storage')
+        class FakeStore:
+            def __init__(self, *args):
+                pass
+            async def async_load(self):
+                return None
+            async def async_save(self, value):
+                pass
+        storage.Store = FakeStore
+        with patch.dict(sys.modules, {'homeassistant.helpers.storage': storage}), \
+                patch('hems.pv_coordinator.ZoneInfo',return_value=timezone.utc):
             real = ns['InverterCoordinator'](c.hass,SimpleNamespace(device_sn='actual'),entry)
         _check(ns['InverterCoordinator'].__new__(ns['InverterCoordinator'])._load_matrix_days == 30,
                'actual coordinator __new__ exposes default depth')

@@ -1328,12 +1328,9 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
     ) -> None:
         """Run the HEMS engine and execute control commands.
 
-        T01 hardening: when the SOC reading is missing or invalid,
-        the engine still runs for diagnostics (so the user sees
-        ``predictive_hint`` with a clear "soc_unknown" reason) but
-        no command is dispatched to the inverter. This is a hard
-        gate — even a Storm pre-emption or user override cannot
-        drive a write while the meter is unreadable.
+        When SOC is missing, ordinary HEMS decisions remain blocked.
+        An already-started keepalive must still restore grid-first
+        output: returning to USB does not depend on battery SOC.
         """
         soc_unknown = corrected_soc is None
         # Synthetic SOC for engine display only — the gate below makes
@@ -1415,13 +1412,15 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
         # Check keepalive
         battery_power = raw.get("batteryPower", 0.0)
 
-        # Finish keepalive only after fresh SOC is available and the return
-        # to grid-first is confirmed; otherwise keep retrying safely.
+        # Once SBU has been attempted, restore USB at the deadline even if
+        # cloud SOC has disappeared. The SOC gate below still blocks every
+        # ordinary HEMS decision; the dispatcher only exempts this exact
+        # USB recovery command. Do not clear the cycle until readback (or
+        # current inverter telemetry) confirms USB.
         if self._hems.keepalive.in_progress and self._keepalive_timer and now >= self._keepalive_timer:
             self._hems.invalidate_predictive("keepalive_end")
             if soc_unknown:
-                _LOGGER.warning("HEMS: keepalive restoration waits for fresh SOC")
-                return
+                _LOGGER.warning("HEMS: restoring USB with SOC unavailable after keepalive")
             finish = self._hems.finish_keepalive(now)
             result = await self._execute_hems_command(finish)
             if result.success or (
@@ -1921,12 +1920,18 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
                 readback_valid=False,
                 error="last poll failed; refusing to dispatch on stale state",
             )
-        # Battery SOC is required for any output/charger write.
-        # Unknown / None SOC means we cannot reason about whether
-        # the device is safe to switch.
+        # A missing SOC blocks normal battery-dependent control. Returning
+        # to USB after an attempted keepalive is a recovery action: it
+        # stops battery discharge and must not wait for cloud SOC to return.
+        # Limit the exception to that exact output-only command.
         live_data = getattr(self, "data", None) or {}
         soc = live_data.get("batterySoc")
-        if decision.output_priority is not None and soc is None:
+        keepalive_usb_restore = (
+            decision.reason == "keepalive_end"
+            and decision.output_priority == OutputPriority.USB
+            and decision.charger_priority is None
+        )
+        if decision.output_priority is not None and soc is None and not keepalive_usb_restore:
             return DispatcherResult(
                 dispatched=False,
                 api_accepted=False,

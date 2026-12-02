@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-from hems.engine import HemsDecision, HemsEngine, SmartMode, DispatcherResult
+from hems.engine import HemsDecision, HemsEngine, SmartMode, DispatcherResult, OutputPriority
 from hems.tuning import HemsTuningService
 
 NOW = datetime(2026, 10, 3, 12)
@@ -317,6 +317,7 @@ class TestEngineRefactor(unittest.TestCase):
             '__name__': 'fake.coordinator',  # required for ``from .hems.engine`` relative import
             'HemsDecision': HemsDecision,
             'DispatcherResult': DispatcherResult,
+            'OutputPriority': OutputPriority,
             'datetime': SimpleNamespace(now=lambda: NOW),
             'uuid': uuid,
             'evidence_journal': SimpleNamespace(
@@ -372,6 +373,57 @@ class TestEngineRefactor(unittest.TestCase):
                 self.assertEqual(e._last_cmd_output, None if failed_channel in ('output', 'exception') else '2')
                 self.assertEqual(e._last_cmd_charger, None if failed_channel in ('charger', 'exception') else '2')
                 self.assertEqual(e._consecutive_failures, 0 if failed_channel == 'neither' else 1)
+
+    def test_keepalive_usb_restore_with_missing_soc_is_narrow(self):
+        source = Path(__file__).resolve().parents[1]/'coordinator.py'
+        tree = ast.parse(source.read_text(encoding='utf-8'))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'InverterCoordinator')
+        method = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == '_execute_hems_command')
+        ns = {
+            '__name__': 'keepalive_test.coordinator',
+            'HemsDecision': HemsDecision,
+            'DispatcherResult': DispatcherResult,
+            'OutputPriority': OutputPriority,
+            'uuid': uuid,
+            'evidence_journal': SimpleNamespace(command_scope=lambda command_id: nullcontext()),
+            '_LOGGER': Mock(),
+        }
+        import types as _t
+        fake_package = _t.ModuleType('keepalive_test')
+        fake_package.__path__ = []
+        fake_hems = _t.ModuleType('keepalive_test.hems')
+        fake_hems.__path__ = []
+        fake_engine = _t.ModuleType('keepalive_test.hems.engine')
+        fake_engine.execute_hems_command = AsyncMock(return_value='dispatched')
+        with patch.dict(sys.modules, {
+            'keepalive_test': fake_package,
+            'keepalive_test.hems': fake_hems,
+            'keepalive_test.hems.engine': fake_engine,
+        }):
+            exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), ns)
+            coordinator = SimpleNamespace(
+                hems_auto_mode=True, last_update_success=True,
+                data={'batterySoc': None, 'gridAvailable': True},
+                api=object(), _hems=object(), _record_hems_evidence=Mock(),
+            )
+            run = lambda decision: asyncio.run(ns['_execute_hems_command'](
+                coordinator, decision, evidence_recorded=True))
+            self.assertEqual(run(HemsDecision(
+                output_priority=OutputPriority.USB, reason='keepalive_end')),
+                'dispatched')
+            self.assertEqual(fake_engine.execute_hems_command.await_count, 1)
+            for decision in (
+                HemsDecision(output_priority=OutputPriority.SBU, reason='keepalive_end'),
+                HemsDecision(output_priority=OutputPriority.USB, reason='ordinary'),
+                HemsDecision(output_priority=OutputPriority.USB,
+                             charger_priority='1', reason='keepalive_end'),
+            ):
+                self.assertFalse(run(decision).dispatched)
+            self.assertEqual(fake_engine.execute_hems_command.await_count, 1)
+            coordinator.data['gridAvailable'] = False
+            self.assertFalse(run(HemsDecision(
+                output_priority=OutputPriority.USB, reason='keepalive_end')).dispatched)
+            self.assertEqual(fake_engine.execute_hems_command.await_count, 1)
 
     def test_invalid_morning_target_cannot_stop_charging(self):
         for mode in (SmartMode.ADAPTIVE, SmartMode.ARBITRAGE):

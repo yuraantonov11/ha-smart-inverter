@@ -116,12 +116,21 @@ class _StubHistoryCoordinator:
         self.monthly_daily_energy: list = []
         self.yearly_monthly_energy: list = []
         self.total_energy_kwh: float = 0.0
+        # The production coordinator now restores and saves a monotonic
+        # lifetime PV counter. Exercise its cache path without HA storage.
+        self._pv_total_loaded = True
+        self._pv_total_saved = 0.0
+        self.saved_pv_totals: list[dict] = []
+        self._pv_total_store = SimpleNamespace(async_save=self._save_pv_total)
         self.daily_historical_weather: dict = {}
         self.daily_weather_count: int = 0
         self._history_coords = (50.45, 30.52)
         # Bind the unwrap helper as a method so ``self._unwrap_history_results``
         # resolves inside the extracted function body.
         self._unwrap_history_results = _unwrap
+
+    async def _save_pv_total(self, value: dict) -> None:
+        self.saved_pv_totals.append(value)
 
     async def _fetch_historical_weather(self) -> dict:
         return {}
@@ -404,10 +413,9 @@ async def _scenario_total_nan():
 _run(_scenario_total_nan())
 
 
-# ── 9. Real API path: total endpoint returns a *real* zero
-# (battery truly produced 0 Wh). The pair is intact, so this
-# is a legitimate update; the cache is *correctly* zeroed.
-# This is the dual of scenario 6: a real zero is not a bug.
+# ── 9. The total endpoint returns a valid zero after a positive
+# lifetime counter. Preserve the accumulated PV total across a
+# transient device reset or restart.
 
 async def _scenario_total_real_zero():
     api = _MockAPI(
@@ -419,10 +427,8 @@ async def _scenario_total_real_zero():
     c = _StubHistoryCoordinator(api)
     c.total_energy_kwh = 555.0
     await _async_update_data(c)
-    # A real ``{"value": 0, "totalEnergy": 0}`` is a real
-    # reading: the cache updates to 0.
-    assert c.total_energy_kwh == 0.0, (
-        f"real zero total must update the cache; got {c.total_energy_kwh!r}"
+    assert c.total_energy_kwh == 555.0, (
+        f"cumulative total must not fall to zero; got {c.total_energy_kwh!r}"
     )
 
 
@@ -609,6 +615,10 @@ def _run_async_update(api, daily, monthly, yearly, seed_total):
             self.yearly_monthly_energy = None
             self.total_energy_kwh = seed_total
             self._last_total_fallback = False
+            self._pv_total_loaded = True
+            self._pv_total_saved = seed_total
+            self.saved_pv_totals: list[dict] = []
+            self._pv_total_store = SimpleNamespace(async_save=self._save_pv_total)
             # Bind the production methods to this instance.
             # ``_async_update_data`` is a coroutine; we wrap it
             # so ``await self._async_update_data()`` works as
@@ -628,6 +638,9 @@ def _run_async_update(api, daily, monthly, yearly, seed_total):
             self._unwrap_history_results = staticmethod(
                 _unwrap_local
             )
+
+        async def _save_pv_total(self, value: dict) -> None:
+            self.saved_pv_totals.append(value)
 
         def _safe_total(self, value, label):
             # The real coordinator passes the result and a label.
@@ -765,8 +778,8 @@ _run(_e2e_real_reading())
 # zero) used to be silently swapped to ``totalEnergy`` by
 # Python's ``or`` short-circuit. We now require ``value`` is
 # genuinely missing (``is None``) before falling back, so a
-# real ``value=0`` is treated as a real reading and the cache
-# updates.
+# real ``value=0`` is recognized as a valid reading. The cumulative
+# counter still keeps its previous higher value.
 async def _e2e_real_zero():
     daily = [{"time": "13", "value": 11.0}]
     monthly = [{"date": "2026-09-30", "value": 12.0}]
@@ -777,10 +790,8 @@ async def _e2e_real_zero():
     )
     c = _run_async_update(api, daily, monthly, yearly, seed_total=42.0)
     await c._async_update_data()
-    # Real 0 means the inverter's cumulative is 0; the cache
-    # is overwritten to 0 (not preserved at the previous 42).
-    assert c.total_energy_kwh == 0.0, (
-        f"real cumulative zero must update the cache: "
+    assert c.total_energy_kwh == 42.0, (
+        f"cumulative total must survive a zero readback: "
         f"got {c.total_energy_kwh!r}"
     )
 

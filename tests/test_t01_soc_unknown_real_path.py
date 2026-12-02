@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import math
 import re
 import sys
 import types
@@ -151,7 +152,8 @@ class _StubHems:
         self.confirm_calls.append((success, None))
 
     def finish_keepalive(self, now):
-        return _SpyHemsDecision(skip=True, reason="keepalive_end")
+        self.keepalive.in_progress = False
+        return _SpyHemsDecision(output_priority="0", reason="keepalive_end")
 
     def set_evaluate_result(self, decision: _SpyHemsDecision):
         self._evaluate_result = decision
@@ -166,6 +168,7 @@ class _StubCoordinator:
         self.hems_auto_mode = True
         self.smart_mode = 0
         self.keepalive_timer = None
+        self._keepalive_timer = None
         self._previous_smart_mode_before_storm = None
         # T10 follow-up: keep the legacy single-flag
         # attribute working for the T01 stub while
@@ -309,6 +312,7 @@ class _StubCoordinator:
         # engine so the count is consistent.
         await self._hems.report_control_success()
         await self._hems.confirm_predictive_delivery(True)
+        return SimpleNamespace(success=True, no_op=False, awaiting_confirmation=False)
 
 
 # Extract the body.
@@ -322,8 +326,10 @@ ns: dict[str, Any] = {
     "datetime": datetime,
     "timezone": timezone,
     "timedelta": __import__("datetime").timedelta,
+    "math": math,
     "uuid": uuid,
     "SmartMode": SimpleNamespace(ADAPTIVE=0, ARBITRAGE=1, STORM=2),
+    "OutputPriority": SimpleNamespace(USB="0", SBU="2"),
     "HemsDecision": _SpyHemsDecision,
     "calibrated_storm_risk": lambda *a, **k: False,
     "parse_predictive_options": lambda *a, **k: {
@@ -348,6 +354,16 @@ helper_nodes = [
         )
     )
 ]
+# The isolated coordinator body also calls the production numeric guard.
+# Execute that helper from the engine source instead of duplicating its logic.
+engine_src = (ROOT / "hems" / "engine.py").read_text(encoding="utf-8")
+engine_tree = ast.parse(engine_src)
+finite_node = next(
+    node for node in engine_tree.body
+    if isinstance(node, ast.FunctionDef) and node.name == "_finite_number"
+)
+exec(compile(ast.fix_missing_locations(ast.Module(body=[finite_node], type_ignores=[])),
+             str(ROOT / "hems" / "engine.py"), "exec"), ns)
 helper_module = ast.fix_missing_locations(
     ast.Module(
         body=[
@@ -574,7 +590,27 @@ _run(_run_hems_engine(
 assert c.dispatched == [], f"engine skip=True must not dispatch: {c.dispatched!r}"
 
 
-# ── 10. Static ordering check (regression on the source) ─────
+# ── 10. Keepalive recovery with missing SOC ───────────────────
+
+# A keepalive that already attempted SBU must restore USB at its deadline,
+# even when the cloud loses SOC. The ordinary unknown-SOC gate above still
+# blocks new HEMS decisions.
+c = _StubCoordinator()
+c._hems.keepalive.in_progress = True
+deadline = datetime(2026, 10, 3, 12, 0, 0)
+c._keepalive_timer = deadline
+_run(_run_hems_engine(
+    c, {"batterySoc": None, "outputSourcePriority": "2",
+        "chargerSourcePriority": "1"},
+    None, deadline,
+))
+assert [reason for reason, _ in c.dispatched] == ["keepalive_end"]
+assert c.dispatched[0][1].output_priority == "0"
+assert c._keepalive_timer is None
+assert not c._hems.keepalive.in_progress
+
+
+# ── 11. Static ordering check (regression on the source) ─────
 
 run_hems_node = next(
     node for node in ast.walk(tree)
