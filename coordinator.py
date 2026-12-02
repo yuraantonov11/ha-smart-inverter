@@ -27,7 +27,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .api import InverterApiClient, InverterOfflineError, TokenExpiredError
 from .const import DOMAIN, HISTORY_POLL_INTERVAL_SEC
 from .hems.forecast import ForecastService
-from .hems.soc_correction import get_real_soc, voltage_to_soc
+from .hems.soc_correction import voltage_to_soc
 from .hems.soc_contract import evaluate as soc_evaluate
 from .hems.engine import (
     HemsEngine,
@@ -37,6 +37,7 @@ from .hems.engine import (
     HemsDecision,
     DispatcherResult,
     _finite_number,
+    _normalize_output,
 )
 from .hems import debug_logging
 from .hems import evidence_journal
@@ -282,6 +283,12 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
         )
         self.api = api
         self._entry = entry
+        from homeassistant.helpers.storage import Store
+
+        self._primary_pv_total_store = Store(
+            hass, 1, f"{DOMAIN}.primary_pv_total.{entry.entry_id}.{self.api.device_sn}"
+        )
+        self._primary_pv_total_saved: float | None = None
         self._consecutive_nulls = 0
         # Audit T20: throttle the
         # device-summary refresh
@@ -1052,7 +1059,19 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
         # and timestamp; the
         # freshness helper will mark
         # the sensor ``stale``.
+        if self._primary_pv_total_saved is None:
+            saved = await self._primary_pv_total_store.async_load()
+            value = saved.get("kwh") if isinstance(saved, dict) else None
+            self._primary_pv_total_saved = 0.0
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+                self._primary_pv_total_saved = value
+                self.api.total_energy = max(self.api.total_energy, value)
+                _LOGGER.info("Restored primary PV lifetime total: %.3f kWh", value)
         await self._maybe_refresh_energy_stats(now)
+        total = self.api.total_energy
+        if math.isfinite(total) and total > self._primary_pv_total_saved:
+            await self._primary_pv_total_store.async_save({"kwh": total})
+            self._primary_pv_total_saved = total
 
         # ── Compute corrected SOC ────────────────────────────────────
         # T01 hardening: a missing or invalid batterySoc must NOT
@@ -1062,8 +1081,22 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
         # drove the engine as if the station was at 100 %. We now
         # treat absence and out-of-range as ``None`` and propagate
         # that signal all the way to the control command gate.
-        raw_soc = raw.get("batterySoc")
-        if raw_soc is None:
+        received = self.api.last_realtime_success_received_at
+        measured = self.api.last_realtime_measurement_at
+        interval = self.update_interval.total_seconds() if self.update_interval else 60
+        max_age = min(1800.0, max(180.0, interval * 3.0))
+        check_at = datetime.now(timezone.utc)
+        receipt_fresh = (
+            isinstance(received, datetime) and received.utcoffset() is not None
+            and 0 <= (check_at - received).total_seconds() <= max_age
+        )
+        measurement_fresh = measured is None or (
+            isinstance(measured, datetime) and measured.utcoffset() is not None
+            and 0 <= (check_at - measured).total_seconds() <= max_age
+        )
+        cloud_fresh = receipt_fresh and measurement_fresh
+        raw_soc = raw.get("batterySoc") if cloud_fresh else None
+        if raw_soc is None or isinstance(raw_soc, bool):
             reported_soc = None
             soc_unknown = True
         else:
@@ -1084,10 +1117,7 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
                     soc_unknown = False
         voltage = raw.get("batteryVoltage", 52.0)
         current = raw.get("batteryCurrent", 0.0)
-        if reported_soc is None:
-            corrected_soc = None
-        else:
-            corrected_soc = get_real_soc(reported_soc, voltage, current)
+        corrected_soc = reported_soc
 
         # ── Observation path (SOC v3) ──────────────────────────────────
         # Computed in parallel to the existing ``corrected_soc``; the
@@ -1262,7 +1292,7 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
         # ═══════════════════════════════════════════════════════════════
         # HEMS ENGINE — Run decision cycle
         # ═══════════════════════════════════════════════════════════════
-        if self.hems_auto_mode:
+        if self.hems_auto_mode or self._hems.keepalive.in_progress:
             await self._run_hems_engine(raw, corrected_soc, now)
         else:
             self._hems.invalidate_predictive("hems_auto_off")
@@ -1270,6 +1300,10 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
 
         result = {
             **raw,
+            "batterySoc": reported_soc,
+            "batteryCloudReceivedAt": received,
+            "batteryCloudQuality": ("stale" if not cloud_fresh else
+                                    "soc_missing" if reported_soc is None else "received"),
             "correctedSoc": corrected_soc,
             "socObservation": observation,
             "gridAvailable": grid_available,
@@ -1381,25 +1415,33 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
         # Check keepalive
         battery_power = raw.get("batteryPower", 0.0)
 
-        # Finish keepalive if timer expired
+        # Finish keepalive only after fresh SOC is available and the return
+        # to grid-first is confirmed; otherwise keep retrying safely.
         if self._hems.keepalive.in_progress and self._keepalive_timer and now >= self._keepalive_timer:
             self._hems.invalidate_predictive("keepalive_end")
+            if soc_unknown:
+                _LOGGER.warning("HEMS: keepalive restoration waits for fresh SOC")
+                return
             finish = self._hems.finish_keepalive(now)
-            # T01: never write to the inverter with an unknown SOC,
-            # even to finish a keepalive. The keepalive timer simply
-            # expires without a write; the next valid sample will
-            # resume normal operation.
-            if not soc_unknown:
-                await self._execute_hems_command(finish)
+            result = await self._execute_hems_command(finish)
+            if result.success or (
+                result.no_op and not result.awaiting_confirmation
+                and _normalize_output(raw.get("outputSourcePriority")) == OutputPriority.USB
+            ):
+                self._keepalive_timer = None
+                _LOGGER.info("HEMS: keepalive USB verified (write_confirmed=%s)", result.success)
             else:
-                _LOGGER.warning(
-                    "HEMS: keepalive ended with unknown SOC; command skipped"
-                )
-            self._keepalive_timer = None
+                self._hems.keepalive.in_progress = True
+                self._keepalive_timer = now + timedelta(seconds=15)
+                _LOGGER.warning("HEMS: keepalive restoration not confirmed; retrying")
             return
 
         # Skip if keepalive in progress
         if self._hems.keepalive.in_progress:
+            if (_normalize_output(raw.get("outputSourcePriority")) == OutputPriority.SBU
+                    and not getattr(self, "_keepalive_seen_sbu", False)):
+                self._keepalive_seen_sbu = True
+                _LOGGER.info("HEMS: keepalive SBU observed in inverter telemetry")
             self._hems.invalidate_predictive("keepalive_in_progress")
             self._record_hems_evidence("held", "keepalive_in_progress", raw=raw, active_holds=["keepalive_in_progress"])
             return
@@ -1412,6 +1454,43 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
             self.hems_last_charger_cmd = None
             self._record_hems_evidence("held", "hems_disabled", raw=raw, active_holds=["hems_disabled"])
             return
+
+        # Track idle time continuously. Start only with fresh SOC, grid
+        # available, grid-first selected, and reserve safely above minimum.
+        valid_battery_power = _finite_number(raw.get("batteryPower"))
+        if valid_battery_power is not None and not soc_unknown:
+            reserve_soc = compute_reserve_soc(self._entry.options)
+            can_start_keepalive = (
+                self.hems_enabled
+                and self.hems_auto_mode
+                and self._entry.options.get("battery_keepalive_enabled", False)
+                and effective_mode != SmartMode.STORM
+                and self._forced_charge_until is None
+                and self._grid_available
+                and _normalize_output(raw.get("outputSourcePriority")) == OutputPriority.USB
+                and corrected_soc is not None
+                and corrected_soc > max(self._hems.keepalive.MIN_SOC, reserve_soc)
+            )
+            keepalive_start = self._hems.check_keepalive(
+                valid_battery_power, corrected_soc, now,
+                allow_start=can_start_keepalive, minimum_soc=reserve_soc,
+            )
+            if keepalive_start is not None:
+                self._hems.invalidate_predictive("keepalive_start")
+                self._keepalive_seen_sbu = False
+                self._keepalive_timer = now + timedelta(seconds=self._hems.keepalive.DURATION_SEC)
+                result = await self._execute_hems_command(keepalive_start)
+                if result.success:
+                    self.hems_last_reason = keepalive_start.reason
+                    self.hems_last_output_cmd = keepalive_start.output_priority
+                    self.hems_last_charger_cmd = None
+                    _LOGGER.info("HEMS: keepalive SBU confirmed; USB return scheduled")
+                else:
+                    _LOGGER.warning(
+                        "HEMS: keepalive SBU unconfirmed (dispatched=%s accepted=%s); USB return scheduled",
+                        result.dispatched, result.api_accepted,
+                    )
+                return
 
         # Run main HEMS evaluation
         pv_power = raw.get("pvPower", 0.0)
@@ -2139,17 +2218,18 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
         self._hems.invalidate_predictive("inverter_offline")
         if self.data is not None:
             fallback = dict(self.data)
+            fallback.update(batterySoc=None, correctedSoc=None, batteryCloudQuality="offline")
             fallback["online"] = False
             fallback["lastUpdated"] = now.isoformat()
             return fallback
 
         return {
             "pvPower": 0.0, "gridPower": 0.0, "batteryPower": 0.0,
-            "loadPower": 0.0, "batterySoc": 100.0, "pvVoltage": 0.0,
+            "loadPower": 0.0, "batterySoc": None, "pvVoltage": 0.0,
             "gridVoltage": 230.0, "batteryVoltage": 52.0,
             "loadPercentage": 0.0, "workingMode": "unknown",
             "outputSourcePriority": "", "chargerSourcePriority": "",
-            "batteryCurrent": 0.0, "correctedSoc": 100.0,
+            "batteryCurrent": 0.0, "correctedSoc": None, "batteryCloudQuality": "offline",
             "gridAvailable": True, "gridTransition": "none",
             "online": False, "lastUpdated": now.isoformat(),
         }
@@ -3289,6 +3369,13 @@ class HistoryCoordinator(DataUpdateCoordinator):
         self.monthly_daily_energy: list[dict] = []
         self.yearly_monthly_energy: list[dict] = []
         self.total_energy_kwh: float = 0.0
+        from homeassistant.helpers.storage import Store
+
+        self._pv_total_store = Store(
+            self.hass, 1, f"{DOMAIN}.pv_total.{self._entry.entry_id}.{self.api.device_sn}"
+        )
+        self._pv_total_loaded = False
+        self._pv_total_saved = 0.0
         # Daily historical weather: {date_str: wmo_code} populated from
         # Open-Meteo Historical API for the history graph overlays.
         self.daily_historical_weather: dict[str, int] = {}
@@ -3478,6 +3565,14 @@ class HistoryCoordinator(DataUpdateCoordinator):
         The total slot additionally preserves the previous
         ``self.total_energy_kwh`` when the total endpoint fails.
         """
+        if not self._pv_total_loaded:
+            saved = await self._pv_total_store.async_load()
+            value = saved.get("kwh") if isinstance(saved, dict) else None
+            if isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+                self.total_energy_kwh = max(self.total_energy_kwh, value)
+                self._pv_total_saved = value
+                _LOGGER.info("Restored PV lifetime total: %.3f kWh", value)
+            self._pv_total_loaded = True
         _LOGGER.debug("HistoryCoordinator: fetching historical data")
 
         try:
@@ -3498,6 +3593,8 @@ class HistoryCoordinator(DataUpdateCoordinator):
             monthly_energy, monthly_fallback = monthly_pair
             yearly_energy, yearly_fallback = yearly_pair
             total_data, total_kwh, total_fallback = total_pair
+            if total_fallback:
+                total_kwh = self.total_energy_kwh
 
             _LOGGER.info(
                 "HistoryCoordinator: daily=%d monthly=%d yearly=%d total_keys=%s "
@@ -3543,7 +3640,11 @@ class HistoryCoordinator(DataUpdateCoordinator):
             # so a malformed ``{"value": 0}`` cannot zero the
             # cached total.
             if not total_fallback:
+                total_kwh = max(self.total_energy_kwh, total_kwh)
                 self.total_energy_kwh = total_kwh
+                if total_kwh > self._pv_total_saved:
+                    await self._pv_total_store.async_save({"kwh": total_kwh})
+                    self._pv_total_saved = total_kwh
 
             # Refresh daily historical weather (last 7 days) in the
             # background so the history graph can show icons.

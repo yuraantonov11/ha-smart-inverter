@@ -580,14 +580,19 @@ class InverterApiClient:
                         f"{[str(d.get('id', '')) for d in devices]}"
                     )
                 dev = devices[0]
+            previous_device_sn = self.device_sn
             self.device_sn = str(dev.get("id", ""))
             self.current_station_id = str(dev.get("stationId", ""))
             self.daily_energy = self._parse_double(
                 dev.get("dailyProducedQuantity")
             )
-            self.total_energy = self._parse_double(
+            total = self._parse_double(
                 dev.get("totalProducedQuantity")
             )
+            if previous_device_sn != self.device_sn:
+                self.total_energy = 0.0
+            if math.isfinite(total) and total > self.total_energy:
+                self.total_energy = total
             # Audit T20 follow-up: publish
             # the freshness triple
             # alongside ``daily_energy``.
@@ -815,7 +820,7 @@ class InverterApiClient:
         if (
             self.total_energy is not None
             and self.total_energy > 0
-            and total_value < self.total_energy - 0.001
+            and total_value < self.total_energy
         ):
             # Audit T20 fix #2:
             # monotonic-decrease
@@ -1008,14 +1013,14 @@ class InverterApiClient:
         # and "invalid token" in production — none of which triggered
         # re-auth, leading to an infinite "no data, retry" loop on stale
         # tokens until the user manually reloaded the integration.
-        if code in (9, 401, 1001, 1002, 40101, 40102):
+        if str(code) in ("9", "401", "1001", "1002", "40101", "40102", "100009"):
             raise TokenExpiredError(
                 f"Token expired on {endpoint} (code={code})"
             )
         if isinstance(message, str):
             msg_lower = message.lower()
             if (
-                ("token" in msg_lower and ("expired" in msg_lower or "invalid" in msg_lower))
+                ("token" in msg_lower and ("expired" in msg_lower or "invalid" in msg_lower or "missing" in msg_lower))
                 or ("auth" in msg_lower and ("fail" in msg_lower or "invalid" in msg_lower or "denied" in msg_lower))
                 or ("unauthorized" in msg_lower)
                 or ("session" in msg_lower and ("expired" in msg_lower or "invalid" in msg_lower))

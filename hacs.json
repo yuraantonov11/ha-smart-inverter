@@ -2,7 +2,7 @@
   "name": "Smart Solar Inverter",
   "content_in_root": true,
   "zip_release": false,
-  "homeassistant": "2023.6.0",
+  "homeassistant": "2026.10.2",
   "render_readme": true,
   "country": ["UA"]
 }

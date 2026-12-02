@@ -48,6 +48,7 @@
         "data": {
           "poll_interval": "Polling interval (seconds)",
           "reserve_soc": "Reserve SOC (%)",
+          "battery_keepalive_enabled": "Захист батареї від сну (короткий розряд SBU)",
           "pv_surplus_threshold_w": "PV surplus threshold (W)",
           "tariff_day": "Day tariff (UAH/kWh)",
           "tariff_night": "Night tariff (UAH/kWh)",

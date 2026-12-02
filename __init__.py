@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-__version__ = "1.9.3"
+__version__ = "1.9.4"
 
 
+import asyncio
 import hashlib
 import logging
 import json
@@ -16,8 +17,11 @@ from datetime import timedelta
 from pathlib import Path
 from typing import NamedTuple
 
+import aiohttp
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 
@@ -200,9 +204,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     try:
-        # Authenticate
-        if not await api.authenticate():
+        # A network outage is temporary; let HA retry instead of leaving
+        # the entry permanently failed after a restart.
+        try:
+            authenticated = await api.authenticate()
+        except Exception as exc:
+            cause = exc.__cause__ or exc
+            if isinstance(cause, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
+                raise ConfigEntryNotReady("Inverter cloud is unreachable") from exc
+            raise
+        if not authenticated:
             _LOGGER.error("Failed to authenticate with inverter API")
+            await api.close()
             return False
 
         # Bind the entry journal before the first coordinator poll so setup's
@@ -459,6 +472,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         return True
 
+    except ConfigEntryNotReady:
+        try:
+            await api.close()
+        except Exception:
+            _LOGGER.debug("Could not close inverter connection before retry", exc_info=True)
+        raise
     except Exception:
         _LOGGER.error("CRITICAL: Failed to set up inverter integration", exc_info=True)
         try:

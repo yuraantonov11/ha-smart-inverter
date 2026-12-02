@@ -881,9 +881,12 @@ class BleDiagnosticRunner:
         connect_timeout = float(
             entry_option(self.entry, "ble_connect_timeout", 20.0)
         )
-        # A callable factory (no ``connect`` attribute) is what the provider
-        # treats as a factory, and it is resolved lazily, so the bleak client is
-        # only constructed when a session is actually opened.
+        async def connect_client() -> Any:
+            from bleak_retry_connector import establish_connection
+
+            return await establish_connection(
+                client_class, device, "RWB1", max_attempts=2, timeout=connect_timeout
+            )
         return Rwb1BleTelemetryProvider(
             identity=SourceIdentity(
                 provider_id="rwb1_ble",
@@ -892,7 +895,7 @@ class BleDiagnosticRunner:
             ),
             dtu_id=self.dtu_id,
             ble_device=device,
-            bleakenector=lambda: client_class(device, timeout=connect_timeout),
+            connected_client_factory=connect_client,
             min_interval=self.interval,
             settle_seconds=0.0,
             response_timeout=self.response_timeout,

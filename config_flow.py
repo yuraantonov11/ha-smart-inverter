@@ -801,7 +801,11 @@ class InverterOptionsFlow(config_entries.OptionsFlow):
                         vol.Coerce(int),
                         vol.Range(min=5, max=86400),
                     ),
-vol.Optional(
+                    vol.Optional(
+                        "battery_keepalive_enabled",
+                        default=current.get("battery_keepalive_enabled", False),
+                    ): bool,
+                    vol.Optional(
                         "hems_enabled",
                         default=current.get("hems_enabled", DEFAULT_HEMS_ENABLED),
                     ): bool,

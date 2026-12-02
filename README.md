@@ -9,7 +9,7 @@ Custom integration for **solar inverters** with battery storage and HEMS control
 Currently supports the `solar.siseli.com` cloud platform (POW-HUB, SmartESS, Easun, and other brands using ECO/MAX-730 Wi-Fi modules).
 Architecture is designed to support additional data sources in the future (direct inverter connection, other cloud platforms).
 
-The current integration version is **1.9.3**, matching `manifest.json` and the
+The current integration version is **1.9.4**, matching `manifest.json` and the
 root `__init__.py`. Release tags and GitHub Releases are created manually by the
 maintainer after review; the `develop` branch does not receive an automatic
 `-dev` suffix or release tag.
@@ -93,24 +93,23 @@ The full service set is registered when the integration is set up. Run
 
 ```bash
 cd /config/custom_components
-git clone https://github.com/yuraantonov11/ha-smart-inverter.git powmr_inverter
+git clone --branch v1.9.4 --depth 1 https://github.com/yuraantonov11/ha-smart-inverter.git powmr_inverter
 ```
 
 Restart HA, then add the integration from the UI.
 
-### HA Package
+### Optional power notifications
 
-Copy `homeassistant/Inverter_native_package.yaml` → `/config/packages/`  
-Copy `homeassistant/Inverter_dashboard.yaml` → `/config/`
+Copy the two YAML files from `blueprints/automation/smart_solar/` into the matching directory under your Home Assistant configuration. Open **Settings → Automations & scenes → Blueprints**, then create an automation from each blueprint. Choose your inverter’s AC availability binary sensor and signed battery power sensor (negative watts during discharge), respectively. For push, enter the `notify.mobile_app_...` action for your own phone from **Developer Tools → Actions**. You can leave it blank for Home Assistant inbox notifications only.
+
+Grid loss and restoration require 10 seconds in the new state. Discharge alerts require more than 50 W of discharge for 20 seconds. Home Assistant and the push connection need to be available to deliver a notification.
 
 ## 🔧 Requirements
 
-- Home Assistant. This repository does not declare or verify a minimum
-  supported Home Assistant version, so no oldest-version claim is made here.
+- Home Assistant 2026.10.2 or later. This is the baseline for release validation.
 - Active account at [solar.siseli.com](https://solar.siseli.com)
 - Wi-Fi module ECO/MAX-730 connected to inverter
-- Runtime Python dependencies declared in `manifest.json`: `aiohttp>=3.9.0`
-  and `cryptography` (Home Assistant installs manifest requirements).
+- Uses the HTTP and cryptography libraries already provided by Home Assistant. Optional RWB1 BLE diagnostics use Home Assistant Bluetooth.
 - `requirements-dev.txt` includes `homeassistant>=2024.1.0` for tests; this is
   not a supported-minimum claim for the integration.
 

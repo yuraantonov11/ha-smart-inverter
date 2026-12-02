@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -192,10 +193,14 @@ class InverterLowBatterySensor(InverterBinarySensorBase):
         )
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         if self.coordinator.data is None:
-            return False
-        soc = self.coordinator.data.get("correctedSoc", 100.0) or 100.0
+            return None
+        soc = self.coordinator.data.get("correctedSoc")
+        if isinstance(soc, bool) or not isinstance(soc, (int, float)):
+            return None
+        if not math.isfinite(soc) or not 0 <= soc <= 100:
+            return None
         return soc < 25.0
 
 

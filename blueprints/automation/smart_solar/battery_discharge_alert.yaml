@@ -1,0 +1,41 @@
+blueprint:
+  name: Smart Solar — battery discharge alert
+  description: Sends a Home Assistant notification and optionally a mobile push. Does not control the inverter.
+  domain: automation
+  input:
+    source:
+      name: Signed battery power sensor (negative watts on discharge)
+      selector:
+        entity:
+          domain: sensor
+    phone_action:
+      name: Mobile push action (optional)
+      description: Enter the notify.mobile_app action for your own device, or leave blank.
+      default: ""
+      selector:
+        text:
+mode: queued
+variables:
+  phone_action: !input phone_action
+triggers:
+  - trigger: numeric_state
+    entity_id: !input source
+    below: -50
+    for: '00:00:20'
+actions:
+  - variables:
+      alert_title: "{{ 'Battery discharging' if trigger.to_state is defined else 'Battery discharge alert test' }}"
+      alert_message: "{{ 'Discharge is ' ~ (trigger.to_state.state | float | abs | round(0)) ~ ' W.' if trigger.to_state is defined else 'The battery discharge alert automation was run manually.' }}"
+  - action: persistent_notification.create
+    data:
+      notification_id: '{{ this.entity_id }}'
+      title: '{{ alert_title }}'
+      message: '{{ alert_message }}'
+  - if:
+      - condition: template
+        value_template: "{{ phone_action is match('^notify[.]mobile_app_[a-z0-9_]+$') }}"
+    then:
+      - action: '{{ phone_action }}'
+        data:
+          title: '{{ alert_title }}'
+          message: '{{ alert_message }}'

@@ -1,3 +1,11 @@
+## 1.9.4 — telemetry and power alerts
+
+- Preserve valid zero battery SOC and avoid substituting a voltage estimate for missing or stale cloud SOC. Cloud telemetry does not establish direct BMS connectivity.
+- Retain cumulative PV energy across reloads for the same inverter. Retry temporary cloud login failures during startup.
+- Use the Home Assistant BLE connection helper for RWB1 discovery and allow more time for cloud command readback.
+- Offer battery keepalive as an opt-in HEMS option. A return to USB is scheduled before sending SBU and verified from readback or a matching fresh mode. Keepalive is disabled by default and requires HEMS automatic mode, grid power and valid SOC above the reserve. Avoid enabling it where an unattended source transfer could interrupt critical loads. A Home Assistant shutdown during a cycle can interrupt restoration.
+- Add optional native Home Assistant automation blueprints for grid loss and restoration, and battery discharge. The blueprints do not switch the inverter.
+
 ## 1.9.3 — forecast evaluation and autonomy observation
 
 - Show seven- and thirty-day solar forecast evaluation and retrospective load-model validation.

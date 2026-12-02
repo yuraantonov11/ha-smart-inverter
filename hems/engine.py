@@ -1012,13 +1012,13 @@ async def execute_hems_command(
                 "first_seen_at": _now_naive,
                 "last_attempt_at": _now_naive,
                 "attempts": 1,
-                # Deadline: 15s after the first attempt.
+                # Allow several cloud poll cycles for device readback.
                 # ``_now_naive`` is local naive; the
                 # caller passes a UTC-aware ``now`` for
                 # the deadline. We store as naive local
                 # (matches the rest of the engine) and
                 # convert on read.
-                "deadline_at": _now_naive + timedelta(seconds=15),
+                "deadline_at": _now_naive + timedelta(seconds=180),
             }
         except Exception:
             pass
@@ -2317,38 +2317,36 @@ class HemsEngine:
             summary["confirmed"] += 1
         return summary
 
-    def check_keepalive(self, battery_power: float, soc: float, now: datetime | None = None) -> HemsDecision | None:
-        """Check if battery keepalive is needed.
-
-        If battery inactive (|power| < 50W) for 2+ hours while on USB mode,
-        briefly switch to SBU to wake the BMS.
-
-        Returns a HemsDecision to apply, or None if no keepalive needed.
-        """
+    def check_keepalive(
+        self,
+        battery_power: float,
+        soc: float,
+        now: datetime | None = None,
+        *,
+        allow_start: bool = True,
+        minimum_soc: float | None = None,
+    ) -> HemsDecision | None:
+        """Start a brief battery wake cycle after prolonged safe idle."""
         now = now or datetime.now()
         self._track_battery_activity(battery_power, now)
-
-        if self.keepalive.in_progress:
+        if not allow_start or self.keepalive.in_progress:
             return None
-
-        if soc <= self.keepalive.MIN_SOC:
+        if self._manual_override_until and _tz_compare(now, self._manual_override_until) < 0:
             return None
-
-        if self.keepalive.last_activity_at is None:
+        if self._blocked_until and _tz_compare(now, self._blocked_until) < 0:
             return None
-
-        inactive_duration = now - self.keepalive.last_activity_at
+        required_soc = max(self.keepalive.MIN_SOC, minimum_soc or 0.0)
+        if soc <= required_soc or self.keepalive.last_activity_at is None:
+            return None
+        inactive_duration = _as_utc(now) - _as_utc(self.keepalive.last_activity_at)
         if inactive_duration < timedelta(hours=self.keepalive.INTERVAL_HOURS):
             return None
-
-        # Battery has been inactive for 2+ hours → wake it up
         self.keepalive.in_progress = True
         _LOGGER.info(
             "HEMS: battery keepalive — inactive for %.1fh, switching to SBU for %ds",
             inactive_duration.total_seconds() / 3600,
             self.keepalive.DURATION_SEC,
         )
-
         return HemsDecision(
             output_priority=OutputPriority.SBU,
             reason=_Reason.KEEPALIVE_START,
@@ -2359,7 +2357,6 @@ class HemsEngine:
         now = now or datetime.now()
         self.keepalive.in_progress = False
         self.keepalive.last_activity_at = now
-        _LOGGER.info("HEMS: keepalive finished — back to USB")
         return HemsDecision(
             output_priority=OutputPriority.USB,
             reason=_Reason.KEEPALIVE_END,
@@ -2934,5 +2931,5 @@ class HemsEngine:
 
     def _track_battery_activity(self, battery_power: float, now: datetime) -> None:
         """Track battery activity for keepalive timing."""
-        if abs(battery_power) > self.keepalive.POWER_INACTIVE_THRESHOLD:
+        if self.keepalive.last_activity_at is None or abs(battery_power) > self.keepalive.POWER_INACTIVE_THRESHOLD:
             self.keepalive.last_activity_at = now

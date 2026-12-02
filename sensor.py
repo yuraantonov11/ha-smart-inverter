@@ -195,7 +195,20 @@ SENSORS: tuple[InverterSensorDescription, ...] = (
         value_fn=lambda d: d.get("correctedSoc"),
         attr_fn=lambda d: {
             "reported_soc": d.get("batterySoc"),
-            "correction_method": "LiFePO4 OCV + IR-drop compensation",
+            "source": "inverter_cloud",
+            "correction_method": "reported_only",
+            "cloud_quality": d.get("batteryCloudQuality"),
+            "bms_connection": "unverified",
+        },
+    ),
+    InverterSensorDescription(
+        key="battery_cloud_received_at",
+        name="Battery cloud telemetry received",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda d: d.get("batteryCloudReceivedAt"),
+        attr_fn=lambda d: {
+            "cloud_quality": d.get("batteryCloudQuality"),
+            "bms_connection": "unverified",
         },
     ),
     # ── SOC v3 observation sensors (diagnostic) ──────────────────────

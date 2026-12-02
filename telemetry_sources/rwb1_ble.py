@@ -52,7 +52,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 from .models import SourceFrame, SourceIdentity, SourceKind
 from .rwb1_ble_codec import (
@@ -408,6 +408,7 @@ class Rwb1BleTelemetryProvider:
         identity: SourceIdentity,
         dtu_id: str,
         bleakenector: Bleakenector | Callable[[], Bleakenector] | None = None,
+        connected_client_factory: Callable[[], Awaitable[Any]] | None = None,
         device_address: str | None = None,
         ble_device: Any | None = None,
         min_interval: float = DEFAULT_MIN_INTERVAL,
@@ -434,6 +435,7 @@ class Rwb1BleTelemetryProvider:
         self._identity = identity
         self._dtu_id = dtu_id
         self._connector = bleakenector
+        self._connected_client_factory = connected_client_factory
         self._device_address = device_address
         self._ble_device = ble_device
         self._min_interval = float(min_interval)
@@ -553,13 +555,17 @@ class Rwb1BleTelemetryProvider:
         now = self._clock()
         if now < self._next_attempt_at:
             raise Rwb1BleTimeout("connection backoff is still in effect")
-        client = self._build_client()
+        client = None
         notifying = False
         try:
             # Order matters: real bleak refuses ``client.services`` until the
             # connection has completed service discovery, so discovery is read
             # only *after* connect() returned.
-            await asyncio.wait_for(client.connect(), timeout=self._connect_timeout)
+            if self._connected_client_factory is None:
+                client = self._build_client()
+                await asyncio.wait_for(client.connect(), timeout=self._connect_timeout)
+            else:
+                client = await self._connected_client_factory()
             service = client.services.get_service(SERVICE_UUID)
             if service is None:
                 raise Rwb1BleTransportError("FEE7 service was not discovered")
@@ -571,8 +577,9 @@ class Rwb1BleTelemetryProvider:
             # slot -- connect() acquired it before discovery finished. This is
             # the same tracked teardown the fully-connected path uses, so a
             # second cancellation cannot strand it.
-            task = self._start_cleanup(client, notifying=notifying)
-            await self._await_tracked_cleanup(task, deadline=self._cleanup_deadline)
+            if client is not None:
+                task = self._start_cleanup(client, notifying=notifying)
+                await self._await_tracked_cleanup(task, deadline=self._cleanup_deadline)
             raise
         self._client = client
         self._notifying = True
