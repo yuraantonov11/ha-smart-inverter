@@ -1012,13 +1012,13 @@ async def execute_hems_command(
                 "first_seen_at": _now_naive,
                 "last_attempt_at": _now_naive,
                 "attempts": 1,
-                # Allow several cloud poll cycles for device readback.
+                # Deadline: 15s after the first attempt.
                 # ``_now_naive`` is local naive; the
                 # caller passes a UTC-aware ``now`` for
                 # the deadline. We store as naive local
                 # (matches the rest of the engine) and
                 # convert on read.
-                "deadline_at": _now_naive + timedelta(seconds=180),
+                "deadline_at": _now_naive + timedelta(seconds=15),
             }
         except Exception:
             pass
