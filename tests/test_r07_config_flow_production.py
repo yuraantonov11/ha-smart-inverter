@@ -444,6 +444,7 @@ class TestConfigFlowProduction(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             create_kwargs["data"]["selected_device_sn"], "A"
         )
+        self.assertIs(create_kwargs["options"]["battery_keepalive_enabled"], False)
         flow.async_show_form.assert_not_called()
 
     async def test_picker_with_reordered_list(self):
