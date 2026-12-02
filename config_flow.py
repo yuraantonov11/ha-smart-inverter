@@ -562,6 +562,7 @@ class InverterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             options={
                 **predictive_options,
                 "predictive_mode": predictive_options["predictive_default_mode"].lower(),
+                "battery_keepalive_enabled": False,
             },
             data={
                 CONF_EMAIL: email,
@@ -803,7 +804,7 @@ class InverterOptionsFlow(config_entries.OptionsFlow):
                     ),
                     vol.Optional(
                         "battery_keepalive_enabled",
-                        default=current.get("battery_keepalive_enabled", False),
+                        default=current.get("battery_keepalive_enabled", True),
                     ): bool,
                     vol.Optional(
                         "hems_enabled",

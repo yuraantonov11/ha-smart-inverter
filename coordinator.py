@@ -1462,7 +1462,9 @@ class InverterCoordinator(PvLearningCoordinatorMixin, DataUpdateCoordinator):
             can_start_keepalive = (
                 self.hems_enabled
                 and self.hems_auto_mode
-                and self._entry.options.get("battery_keepalive_enabled", False)
+                # Pre-1.9.4 entries have no key and used keepalive by default.
+                # New entries persist False during setup.
+                and self._entry.options.get("battery_keepalive_enabled", True)
                 and effective_mode != SmartMode.STORM
                 and self._forced_charge_until is None
                 and self._grid_available
