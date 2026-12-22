@@ -1,0 +1,55 @@
+blueprint:
+  name: Battery discharge alert with keepalive exclusion
+  description: Alert on battery discharge while suppressing short keepalive cycles when the grid is available.
+  domain: automation
+  input:
+    battery_power:
+      name: Battery power sensor (negative when discharging)
+      selector:
+        entity:
+          domain: sensor
+    grid_available:
+      name: Grid availability sensor (on when available)
+      selector:
+        entity:
+          domain: binary_sensor
+    predictive_decision:
+      name: Predictive decision state sensor
+      selector:
+        entity:
+          domain: sensor
+    notification_action:
+      name: Notification actions
+      selector:
+        action:
+mode: single
+variables:
+  battery_power: !input battery_power
+  grid_available: !input grid_available
+  predictive_decision: !input predictive_decision
+triggers:
+  - trigger: numeric_state
+    entity_id: !input battery_power
+    below: -50
+    for: '00:00:20'
+actions:
+  - if:
+      - condition: template
+        value_template: >-
+          {{ is_state(grid_available, 'on') and
+             state_attr(predictive_decision, 'execution_reason') in
+             ['keepalive_start', 'keepalive_in_progress'] }}
+    then:
+      - wait_template: >-
+          {{ not is_state(grid_available, 'on') or
+             states(battery_power) | float(0) >= -50 }}
+        timeout: '00:02:00'
+        continue_on_timeout: true
+  - condition: numeric_state
+    entity_id: !input battery_power
+    below: -50
+  - variables:
+      alert_title: Battery discharging
+      alert_message: >-
+        Battery discharge power is {{ states(battery_power) | float(0) | abs | round(0) }} W.
+  - sequence: !input notification_action
